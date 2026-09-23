@@ -1,0 +1,1 @@
+{"default":{"max_socket_mem_mb":1024,"max_mbuf_count":1048576,"max_mbuf_total_bytes":1073741824,"max_rx_queues":8,"max_tx_queues":8,"max_ports":2,"max_rte_malloc_bytes":1073741824,"max_lcore_count":8,"action_on_violation":"KILL"}}

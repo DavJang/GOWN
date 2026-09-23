@@ -1,0 +1,14 @@
+-- asm
+# A grandchild's [r10-8] must not alias its grandparent's [r10-136].
+stdw [r10-136], 0x12345678
+call 2
+ldxdw r0, [r10-136]
+exit
+call 1
+exit
+stdw [r10-8], 0x66554433
+mov r0, 0
+exit
+-- result
+0x12345678
+-- no register offset

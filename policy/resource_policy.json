@@ -1,0 +1,29 @@
+{
+  "_comment": "DPDK 자원 접근 제어 정책. default 는 모든 PID 에 적용되는 기본값이고, pids 의 각 항목은 해당 PID 에만 override 된다. 0 또는 누락은 무제한.",
+  "default": {
+    "max_socket_mem_mb": 256,
+    "max_mbuf_count": 262144,
+    "max_mbuf_total_bytes": 268435456,
+    "max_rx_queues": 4,
+    "max_tx_queues": 4,
+    "max_ports": 1,
+    "max_rte_malloc_bytes": 67108864,
+    "max_lcore_count": 4,
+    "action_on_violation": "KILL"
+  },
+  "pids": {
+    "_example_pid_12345": {
+      "max_mbuf_count": 524288,
+      "max_mbuf_total_bytes": 536870912,
+      "max_rx_queues": 8,
+      "max_tx_queues": 8,
+      "max_ports": 2,
+      "max_rte_malloc_bytes": 134217728,
+      "action_on_violation": "KILL"
+    }
+  },
+  "_actions": [
+    "ALLOW - 통과 (모니터링만)",
+    "KILL  - 자원 정책 위반 시 SIGKILL"
+  ]
+}

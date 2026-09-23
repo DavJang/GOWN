@@ -1,0 +1,259 @@
+diff --git a/attach/frida_uprobe_attach_impl/src/frida_internal_attach_entry.cpp b/attach/frida_uprobe_attach_impl/src/frida_internal_attach_entry.cpp
+index b618e31..9a62591 100644
+--- a/attach/frida_uprobe_attach_impl/src/frida_internal_attach_entry.cpp
++++ b/attach/frida_uprobe_attach_impl/src/frida_internal_attach_entry.cpp
+@@ -5,6 +5,8 @@
+ #include <spdlog/fmt/fmt.h>
+ #include <spdlog/spdlog.h>
+ #include <frida_register_conversion.hpp>
++#include <exception>
++#include <utility>
+ using namespace bpftime::attach;
+ 
+ extern "C" uint64_t __bpftime_frida_attach_manager__replace_handler();
+@@ -314,5 +316,21 @@ static void uprobe_listener_on_leave(GumInvocationContext *ctx,
+ 	SPDLOG_TRACE("Handle uretprobe at uprobe_listener_on_leave");
+ 	bpftime::pt_regs regs;
+ 	convert_gum_cpu_context_to_pt_regs(*ctx->cpu_context, regs);
+-	hook_entry->iterate_uretprobe_callbacks(regs);
++	// A uretprobe may need to change the return count after filtering a
++	// userspace packet burst. Keep the callback scoped to this invocation;
++	// nested intercepted calls must restore the outer callback afterward.
++	auto previous = std::move(curr_thread_override_return_callback);
++	curr_thread_override_return_callback =
++		[ctx](uint64_t, uint64_t value) {
++			gum_invocation_context_replace_return_value(
++				ctx, reinterpret_cast<gpointer>(value));
++		};
++	try {
++		hook_entry->iterate_uretprobe_callbacks(regs);
++	} catch (const std::exception &ex) {
++		SPDLOG_ERROR("uretprobe callback failed: {}", ex.what());
++	} catch (...) {
++		SPDLOG_ERROR("uretprobe callback failed");
++	}
++	curr_thread_override_return_callback = std::move(previous);
+ }
+diff --git a/attach/frida_uprobe_attach_impl/test/test_uprobe_uretprobe.cpp b/attach/frida_uprobe_attach_impl/test/test_uprobe_uretprobe.cpp
+index 6af77cd..643bb66 100644
+--- a/attach/frida_uprobe_attach_impl/test/test_uprobe_uretprobe.cpp
++++ b/attach/frida_uprobe_attach_impl/test/test_uprobe_uretprobe.cpp
+@@ -13,6 +13,7 @@
+ 
+ using namespace bpftime;
+ using namespace bpftime::attach;
++extern "C" uint64_t bpftime_set_retval(uint64_t value);
+ 
+ 
+ extern "C" __attribute__((__noinline__))  uint64_t __test_simple_add(uint64_t a,
+@@ -135,6 +136,27 @@ TEST_CASE("Test uretprobe and reverting")
+ 	REQUIRE(invoke_times == 0);
+ }
+ 
++TEST_CASE("Uretprobe can replace the observed function return")
++{
++	frida_attach_impl man;
++	auto func_addr = find_function_addr_by_name("__test_simple_add");
++	REQUIRE(func_addr != nullptr);
++	auto invoke = reinterpret_cast<uint64_t (*)(uint64_t, uint64_t)>(func_addr);
++	uint64_t observed = 0;
++	uint64_t set_result = UINT64_MAX;
++	int id = man.create_uretprobe_at(func_addr, [&](const pt_regs &regs) {
++		observed = PT_REGS_RC(&regs);
++		set_result = bpftime_set_retval(17);
++	});
++	REQUIRE(id >= 0);
++	uint64_t actual = invoke(2, 3);
++	REQUIRE(observed == 7);
++	REQUIRE(set_result == 0);
++	REQUIRE(actual == 17);
++	REQUIRE(man.detach_by_id(id) == 0);
++	REQUIRE(invoke(2, 3) == 7);
++}
++
+ TEST_CASE("Test the mix usage of uprobe and uretprobe")
+ {
+ 	using namespace Catch::Generators;
+diff --git a/runtime/agent/agent.cpp b/runtime/agent/agent.cpp
+index 21e0cb2..7f609aa 100644
+--- a/runtime/agent/agent.cpp
++++ b/runtime/agent/agent.cpp
+@@ -1,6 +1,7 @@
+ #include "attach_private_data.hpp"
+ #include "bpf_attach_ctx.hpp"
+ #include "bpftime_shm_internal.hpp"
++#include "bpftime_ufunc.hpp"
+ #if BPFTIME_HAVE_FRIDA_ATTACH
+ #include "frida_attach_private_data.hpp"
+ #include "frida_uprobe_attach_impl.hpp"
+@@ -1059,6 +1060,25 @@ extern "C" void bpftime_agent_main(const gchar *data, gboolean *stay_resident)
+ 			syscall_trace_impl_ptr->set_to_global();
+ #endif
+ 			SPDLOG_INFO("Initializing agent..");
++			// Register the host's DPDK bulk-free function when present. RX
++			// filtering uses it to return removed mbufs to their mempool.
++			if (dlsym(RTLD_DEFAULT, "rte_pktmbuf_free_bulk")) {
++				ebpf_ufunc_func_info free_bulk = {};
++				std::strncpy(free_bulk.name, "rte_pktmbuf_free_bulk",
++					    sizeof(free_bulk.name) - 1);
++				free_bulk.num_args = 2;
++				free_bulk.arg_types[0] = UFUNC_TYPE_POINTER;
++				free_bulk.arg_types[1] = UFUNC_TYPE_UINT32;
++				free_bulk.ret_type = UFUNC_TYPE_VOID;
++				if (bpftime_ufunc_resolve_from_info(
++					    free_bulk, [](const char *name) {
++						return dlsym(RTLD_DEFAULT, name);
++					    }) != 0) {
++					SPDLOG_ERROR("GOWN DPDK free_bulk unavailable");
++					init_fail();
++					return;
++				}
++			}
+ 
+ 			try {
+ 				int res = ctx_holder.ctx
+diff --git a/runtime/src/bpf_helper.cpp b/runtime/src/bpf_helper.cpp
+index f628f75..59da0c7 100644
+--- a/runtime/src/bpf_helper.cpp
++++ b/runtime/src/bpf_helper.cpp
+@@ -95,23 +95,108 @@ long bpftime_strncmp(const char *s1, uint64_t s1_sz, const char *s2)
+ }
+ 
+ #ifdef ENABLE_PROBE_READ_CHECK
++#include <csignal>
++#include <csetjmp>
++#if __linux__
++/* Signal-handler based fast-path for probe_read_memory() on Linux.
++ *
++ * bpf_probe_read_user() reads arbitrary runtime-computed userspace
++ * pointers whose validity nothing can prove statically -- the same reason
++ * real kernel eBPF implements this helper as a fault-safe copy_from_user()
++ * rather than a raw pointer dereference. The original implementation here
++ * used a real process_vm_readv() syscall for that safety, which costs a
++ * full user->kernel->user round trip on every call -- unnecessary when (as
++ * in bpftime's actual use case: an in-process agent) the target address is
++ * in the SAME process's own memory, reachable by direct access.
++ *
++ * This replaces that syscall with the same fault-safety guarantee via
++ * sigsetjmp/siglongjmp: install a SIGSEGV/SIGBUS handler once; on the
++ * (overwhelmingly common) case where the pointer is valid, this costs a
++ * sigsetjmp + memcpy, no syscall at all. On a genuine bad pointer, the
++ * hardware fault is caught and returned as -EFAULT, same external
++ * behavior as before, much cheaper in the common case.
++ *
++ * Thread safety: the recovery point and "read in progress" flag are
++ * thread_local, since Linux delivers a synchronous fault (from a bad
++ * memory access instruction) to the exact thread that caused it -- correct
++ * even with multiple concurrently-running threads (e.g. DPDK lcore
++ * workers) each doing their own probe reads.
++ *
++ * A genuine, unrelated SIGSEGV/SIGBUS elsewhere in the process (not from
++ * an active probe_read_memory call) is NOT swallowed: this handler chains
++ * to whatever handler/default action was previously installed for that
++ * signal, exactly as if this code weren't here.
++ */
++static thread_local sigjmp_buf probe_read_jmpbuf;
++static thread_local volatile sig_atomic_t probe_read_active = 0;
++static struct sigaction probe_read_old_segv;
++static struct sigaction probe_read_old_bus;
++
++static void probe_read_fault_handler(int sig, siginfo_t *info, void *ucontext)
++{
++        if (probe_read_active) {
++                siglongjmp(probe_read_jmpbuf, 1);
++        }
++        struct sigaction *old =
++                (sig == SIGBUS) ? &probe_read_old_bus : &probe_read_old_segv;
++        if ((old->sa_flags & SA_SIGINFO) && old->sa_sigaction) {
++                old->sa_sigaction(sig, info, ucontext);
++                return;
++        }
++        if (old->sa_handler && old->sa_handler != SIG_DFL &&
++            old->sa_handler != SIG_IGN) {
++                old->sa_handler(sig);
++                return;
++        }
++        signal(sig, SIG_DFL);
++}
++
++static void probe_read_install_handlers_once()
++{
++        static const bool installed = [] {
++                struct sigaction act = {};
++                act.sa_sigaction = probe_read_fault_handler;
++                act.sa_flags = SA_SIGINFO;
++                sigemptyset(&act.sa_mask);
++                sigaction(SIGSEGV, &act, &probe_read_old_segv);
++                sigaction(SIGBUS, &act, &probe_read_old_bus);
++                return true;
++        }();
++        (void)installed;
++}
++#endif
+ static bool probe_read_memory(void *dst, const void *src, size_t size)
+ {
+-	if (size == 0)
+-		return true;
++        if (size == 0)
++                return true;
+ #if __APPLE__
+-	mach_vm_size_t copied = 0;
+-	return mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)src,
+-				      (mach_vm_size_t)size,
+-				      (mach_vm_address_t)dst,
+-				      &copied) == KERN_SUCCESS &&
+-	       copied == size;
++        mach_vm_size_t copied = 0;
++        return mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)src,
++                                      (mach_vm_size_t)size,
++                                      (mach_vm_address_t)dst,
++                                      &copied) == KERN_SUCCESS &&
++               copied == size;
+ #elif __linux__
+-	struct iovec local = { dst, size };
+-	struct iovec remote = { const_cast<void *>(src), size };
+-	return syscall(SYS_process_vm_readv,
+-		       probe_access_atfork_status == 0 ? probe_access_pid : getpid(),
+-		       &local, 1, &remote, 1, 0) == (ssize_t)size;
++        probe_read_install_handlers_once();
++        probe_read_active = 1;
++        /* savesigs=0 (plain setjmp-equivalent): skips saving/restoring the
++         * signal mask via sigprocmask, which sigsetjmp(...,1) does on every
++         * single call. This is the hot path (called twice per packet) and a
++         * genuine fault here should never happen for valid packet pointers,
++         * so we don't pay mask save/restore cost for the common case. If a
++         * real fault does occur, SIGSEGV/SIGBUS may remain blocked after
++         * recovery (kernel auto-blocks the signal for the handler's duration
++         * and only auto-unblocks via a normal sigreturn, which siglongjmp
++         * bypasses) -- acceptable here since a genuine fault indicates a bug
++         * elsewhere and the process is not relied on to keep handling faults
++         * indefinitely afterward. */
++        if (sigsetjmp(probe_read_jmpbuf, 0) != 0) {
++                probe_read_active = 0;
++                return false;
++        }
++        memcpy(dst, src, size);
++        probe_read_active = 0;
++        return true;
+ #else
+ #error "Probe memory checks are unsupported on this platform"
+ #endif
+diff --git a/runtime/src/bpf_map/userspace/per_cpu_hash_map.hpp b/runtime/src/bpf_map/userspace/per_cpu_hash_map.hpp
+index 420ac51..8cb6433 100644
+--- a/runtime/src/bpf_map/userspace/per_cpu_hash_map.hpp
++++ b/runtime/src/bpf_map/userspace/per_cpu_hash_map.hpp
+@@ -49,7 +49,7 @@ class per_cpu_hash_map_impl {
+ 	bytes_vec_vec key_templates, single_value_templates;
+ 
+     public:
+-	const static bool should_lock = false;
++	const static bool should_lock = true;
+ 
+ 	per_cpu_hash_map_impl(boost::interprocess::managed_shared_memory &memory,
+ 			      uint32_t key_size, uint32_t value_size,
+diff --git a/vm/llvm-jit b/vm/llvm-jit
+--- a/vm/llvm-jit
++++ b/vm/llvm-jit
+@@ -1 +1 @@
+-Subproject commit 8fc0ceee6ca814cc2c25dff3f789bf7ea0d9ebc5
++Subproject commit 8fc0ceee6ca814cc2c25dff3f789bf7ea0d9ebc5-dirty

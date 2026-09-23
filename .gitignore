@@ -1,0 +1,21 @@
+# Generated objects, runtime state, and host-specific configuration
+*.o
+*.so
+*.a
+*.log
+*.csv
+*.tar
+*.tar.gz
+*.prof
+*.data
+!upstream-patches/llvm-jit-untracked/test/test-cases/*.data
+build/
+runs/
+backup*/
+*.bak*
+core
+core.*
+__pycache__/
+.pytest_cache/
+admission/candidate_20260923/host_tenants.json
+admission/candidate_20260923/vfio156.lock

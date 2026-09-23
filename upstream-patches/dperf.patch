@@ -1,0 +1,21 @@
+diff --git a/src/dpdk.c b/src/dpdk.c
+index 00dba1b..3151fa4 100644
+--- a/src/dpdk.c
++++ b/src/dpdk.c
+@@ -116,7 +116,7 @@ static int dpdk_eal_init(struct config *cfg, char *argv0)
+     char telementry[64] = "--no-telemetry";
+     char flag_pci[] = "-a";
+ #else
+-    char flag_pci[] = "-w";
++    char flag_pci[] = "-a";
+ #endif
+     char socket_mem[64] = "";
+     char file_prefix[64] = "";
+@@ -138,6 +138,7 @@ static int dpdk_eal_init(struct config *cfg, char *argv0)
+     argc += dpdk_append_pci(cfg, argc, argv, flag_pci);
+ 
+     dpdk_set_simd_bitwidth(cfg);
++    { int _i; for(_i=0;_i<argc;_i++) fprintf(stderr,"EAL_ARG[%d]=%s\n",_i,argv[_i]?argv[_i]:"(null)"); }
+     if (rte_eal_init(argc, argv) < 0) {
+         printf("rte_eal_init fail\n");
+         return -1;

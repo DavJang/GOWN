@@ -1,0 +1,18 @@
+{
+  "bpftime": {
+    "path": "/home/sungwoo/bpftime",
+    "head": "edcc8ec1c0d9cff7a241ad7b7467117a81887878"
+  },
+  "bpftime-llvm-jit": {
+    "path": "/home/sungwoo/bpftime/vm/llvm-jit",
+    "head": "8fc0ceee6ca814cc2c25dff3f789bf7ea0d9ebc5"
+  },
+  "dperf": {
+    "path": "/home/sungwoo/dperf",
+    "head": "69998e55f0d9e968e3d53dcb7e1b32d8094144e8"
+  },
+  "dpdk": {
+    "path": "/home/sungwoo/dpdk",
+    "head": "f262f16087ea6a77357a915cf4c0d10ddc7b6562"
+  }
+}

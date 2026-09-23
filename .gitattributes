@@ -1,0 +1,10 @@
+*.c text eol=lf
+*.h text eol=lf
+*.cpp text eol=lf
+*.py text eol=lf
+*.sh text eol=lf
+*.patch text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+ebpf/bpftime_variant/comm_filter_bpftime.bpf.c -text
+ebpf/bpftime_variant/comm_filter_bpftime_cgroup.bpf.c -text

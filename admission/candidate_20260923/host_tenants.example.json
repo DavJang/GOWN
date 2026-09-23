@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "vfio_groups": [156],
+  "host_operator_uids": [1003],
+  "tenants": {
+    "trusted": {"user": "REPLACE_WITH_TRUSTED_ACCOUNT", "uid": 1006, "enabled": true},
+    "malicious": {"user": "REPLACE_WITH_TEST_ACCOUNT", "uid": 1007, "enabled": false}
+  }
+}

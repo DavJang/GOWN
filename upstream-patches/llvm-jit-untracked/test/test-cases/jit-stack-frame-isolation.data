@@ -1,0 +1,12 @@
+-- asm
+# The callee's [r10-8] must not alias the caller's [r10-72].
+stdw [r10-72], 0x11223344
+call 2
+ldxdw r0, [r10-72]
+exit
+stdw [r10-8], 0x55667788
+mov r0, 0
+exit
+-- result
+0x11223344
+-- no register offset

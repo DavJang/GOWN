@@ -1,0 +1,13 @@
+{
+  "rules": [
+    {
+      "_desc": "ALLOW TCP/5678 (l3fwd)",
+      "layer": "L2",
+      "match": {
+        "proto": 6,
+        "dst_port": 5678
+      },
+      "action": "ALLOW"
+    }
+  ]
+}
