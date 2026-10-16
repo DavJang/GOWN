@@ -1,27 +1,83 @@
-# GOWN source snapshot
+# GOWN — a transparent security layer for kernel-bypass (DPDK) container communications
 
-GOWN combines PID-scoped kernel eBPF resource probes with bpftime-based PMD RX/TX filtering for DPDK workloads. This repository contains a curated snapshot of source files and launcher scripts used in the nss-worker validation environment on 2026-09-23. It deliberately omits experiment output, compiled binaries, backups, and host credentials.
+GOWN brings **resource quotas** and **communication policies** to multi-tenant DPDK
+containers without modifying the DPDK application, the PMD libraries, or the host kernel.
+It enforces policy at the DPDK API and PMD function boundaries that every unmodified DPDK
+application traverses:
+
+- **Resource Control** — PID-scoped **kernel eBPF uprobes** on 11 EAL/memory APIs account
+  hugepages, lcores, mbufs, and NIC queues per process and terminate a process before an
+  over-quota allocation commits.
+- **Communication Control (L4)** — an in-process **bpftime** filter on the PMD RX/TX burst
+  classifies every packet against a read-only `comm_policy` hash table (16,384 entries)
+  using **masking + hashing** (a fixed, bounded sequence of masked probes), keyed by the
+  tenant's cgroup-v2 identity. No per-flow cache.
+- **Communication Control (L7)** — optional payload matching via the bpftime **ufunc**
+  provider: a **Hyperscan** regex matcher (primary; e.g. Suricata ET Open DNS rules) and an
+  exact-domain hash matcher (e.g. URLhaus), both batched per burst.
+- **Integrity** — the hook code, the whole `comm_policy` buffer (including empty slots), and
+  the load-time config `RCFG` are mapped **read-only**; a root-owned **two-vector syscall
+  watchdog** (`mprotect(PROT_WRITE)`, `openat(/proc/self/mem)`) SIGKILLs any self-tamper
+  attempt. L7 databases are `O_RDONLY` by ownership.
+
+This is the **final (opt3)** design. See [`MANIFEST.md`](MANIFEST.md) for the component bundle
+and the decisions that shaped it.
 
 ## Source map
 
 | Path | Purpose |
 | --- | --- |
-| `ebpf/resource_monitor.bpf.c`, `loader/resource_loader.c` | Kernel resource API probes and host loader. |
-| `ebpf/comm_filter.bpf.c` | Kernel communication comparison program. |
-| `ebpf/bpftime_variant/comm_filter_bpftime.bpf.c`, `loader/comm_loader.c` | Earlier PID-scoped bpftime communication path. |
-| `ebpf/bpftime_variant/comm_filter_bpftime_cgroup.bpf.c`, `loader/comm_loader_cgroup.c` | Opt-in cgroup-bound bpftime communication path. The host resolves the cgroup ID before attachment; no cgroup lookup is added to each packet. Parsed IPv4 policy misses are dropped in this variant. |
-| `watchdog/gown_watchdog_sidecar.c`, `watchdog/gown_policy_watchdog_cgroup.cpp` | Root-owned prologue and policy/runtime integrity sidecars. |
-| `cgroup/longlived_integrated.sh` | Cgroup-mode integration launcher. |
-| `admission/candidate_20260923/` | Host role policy and scoped VFIO/hugetlb admission prototype. `unpriv_gated_cgroup.sh` is its tested launcher. |
-| `gown_unpriv_20260922_2105/scripts/resource_loader_nopin_candidate.c` | Resource-loader source used by the non-root admission validation launcher. |
-| `upstream-patches/` | Local changes to bpftime, its LLVM-JIT submodule, and dperf, plus the upstream commit IDs. |
+| `ebpf/comm_filter_opt3_16k.bpf.c` | **L4 filter** — opt3 HASH + masked-probe lookup, per-tenant (cgroup_id). |
+| `ebpf/comm_filter_opt3_16k_hs_gate.bpf.c` | **L4+L7 filter** — opt3 plus content-gate + Hyperscan ufunc call. |
+| `ebpf/comm_filter_opt3_16k_redis.bpf.c` | Redis RESP command-block variant on the opt3 base (`-DBLOCK_GET`/`-DBLOCK_SET`). |
+| `ebpf/resource_monitor.bpf.c` | Kernel eBPF, 11 PID-scoped uprobes on EAL/mem resource APIs. |
+| `ebpf/comm_filter.bpf.c`, `ebpf/bpftime_variant/` | Legacy comparison / earlier bpftime paths (superseded by opt3). |
+| `l7/gown_hs_ufunc_batch.c`, `l7/gown_hs_ufunc_dns.c` | Native Hyperscan ufunc providers (batched scan, DNS qname). |
+| `l7/gown_hs_ctl.c` | Loads regex/literal patterns into the Hyperscan DB. |
+| `l7/rules/emerging-dns.rules`, `l7/rules/pat_18k.txt` | Suricata ET Open DNS rules; URLhaus malicious domains (18k). |
+| `integrity/gown_harden.c` | RO-maps code + the whole `comm_policy` buffer (incl. empty slots) + `RCFG`. |
+| `integrity/gown_watchdog_final.sh` | Two-vector event watchdog (`mprotect(RW)` / `openat(/proc/self/mem)` → SIGKILL). |
+| `loader/comm_loader_cgroup.c`, `loader/resource_loader.c`, `loader/gown_comm_loader.sh` | Communication / resource loaders and launcher. |
+| `cgroup/gown_pidcg_verify.py` | Per-tenant cgroup identity bind/verify. |
+| `tools/offsets.json` | `rte_mbuf` field offsets (DPDK 24.11). |
+| `runners/opt3_40g/` | 40 GbE opt3 campaign runners (throughput / RTT-hist / 4-mode server harness / VF prep). |
+| `runners/fstack_app/` | Real-app (f-stack Redis/nginx) throughput + command-block demos. |
+| `runners/integrity/` | Tenant hardening runner, hardening-enforcement integration, watchdog self-test. |
+| `admission/candidate_20260923/`, `cgroup/longlived_integrated.sh` | Opt-in cgroup/VFIO/hugetlb admission prototype and launcher. |
+| `upstream-patches/` | Local changes to bpftime, its LLVM-JIT submodule, and dperf, plus upstream commit IDs. |
+| `watchdog/` | Legacy polling sidecars, **superseded** by `integrity/` (read-only mapping + two-vector watchdog). |
 
-The admission prototype was verified with a **copied dperf binary that pauses before EAL initialization**, a configured VFIO device group, and tested ixgbe symbols. This snapshot does not claim mandatory admission for arbitrary unmodified DPDK applications. The two watchdogs poll selected state outside the packet path; they have no automatic supervisor and can miss a change restored between scans.
+## What is *not* in this repository
 
-## Dependencies and local setup
+This is a **source and script archive**, not a turnkey build. By design it omits:
 
-The source checkouts recorded in `upstream-patches/commits.json` were bpftime `edcc8ec1c0d9cff7a241ad7b7467117a81887878`, LLVM-JIT submodule `8fc0ceee6ca814cc2c25dff3f789bf7ea0d9ebc5`, dperf `69998e55f0d9e968e3d53dcb7e1b32d8094144e8`, and DPDK `f262f16087ea6a77357a915cf4c0d10ddc7b6562`. The patches are snapshots of **working-tree differences**, not proof that every patched line was present in each installed binary. Build and launcher paths are currently specific to `/home/sungwoo`; adapt them to another host and audit privileges, VFIO groups, CPU affinity, and policy before running.
+- Compiled objects and libraries — the `.bpf.o` filter objects and, in particular, the
+  bpftime runtime libraries (`libbpftime-agent.so`, `libbpftime-syscall-server.so`, ~235 MB)
+  are not tracked (`*.o` / `*.so` are gitignored). Build bpftime from upstream with the
+  patches in `upstream-patches/` and compile the `.bpf.c` sources against the headers here.
+- Experiment output, run logs, backups, and host credentials.
 
-To configure roles for an authorized test host, copy `admission/candidate_20260923/host_tenants.example.json` to the ignored `host_tenants.json` and replace the example account names, UIDs, VFIO groups, and host operator UIDs with that host's actual values. Enabling a role does not itself grant VFIO access. The host controller admits a target only after loader, agent, and watchdog readiness checks.
+## Platform and build
 
-This is a source archive, not a turnkey installer. The current test host's compiled objects, libraries, and run logs remain outside Git. Historical performance results from earlier configurations must not be treated as measurements of the cgroup/admission prototype.
+Validated on an Intel Xeon testbed (Ubuntu 22.04, kernel 6.8, DPDK 24.11): a Mellanox
+ConnectX-6 Dx 40 GbE NIC for the opt3 performance campaigns and an Intel 82599ES 10 GbE NIC
+for the f-stack Redis/nginx application runs. The BPF filters are built with, e.g.:
+
+```
+clang -O2 -g -target bpf -D__TARGET_ARCH_x86_64 -DGOWN_STRICT \
+      -mllvm -unroll-threshold=10000 -I. -Iebpf \
+      -c ebpf/comm_filter_opt3_16k.bpf.c -o comm_filter_opt3_16k.bpf.o
+```
+
+Add `-DBLOCK_GET` / `-DBLOCK_SET` for the Redis command-block variant.
+
+## Caveats
+
+- **Runner scripts reference their original absolute paths** under `/home/sungwoo/...`; they
+  are a curated collection, not a self-contained bundle. Adapt paths, and audit privileges,
+  VFIO groups, CPU affinity, and policy before running on another host.
+- The admission prototype was verified with a copied dperf binary that pauses before EAL
+  initialization, a configured VFIO group, and tested ixgbe symbols; it does not claim
+  mandatory admission for arbitrary unmodified DPDK applications.
+- Read-only mapping and the watchdog are armed after the agent installs its hooks; the
+  interval before they are armed is covered at the network layer by the start-gate.
